@@ -44,6 +44,25 @@ public class MenuTargetTest
 	}
 
 	@Test
+	public void doesNotTreatQuestTierParenthesesAsStackSuffix()
+	{
+		MenuTarget target = MenuTarget.parse("Clue scroll (beginner)");
+
+		assertEquals("Clue scroll (beginner)", target.getName());
+		assertNull(target.getCoreName());
+		assertNull(target.getCoreSuffix());
+	}
+
+	@Test
+	public void keepsCombatLevelAsSuffix()
+	{
+		MenuTarget target = MenuTarget.parse("Goblin (level-2)");
+
+		assertEquals("Goblin", target.getCoreName());
+		assertEquals(" (level-2)", target.getCoreSuffix());
+	}
+
+	@Test
 	public void parsesPlainTarget()
 	{
 		MenuTarget target = MenuTarget.parse("Bank booth");

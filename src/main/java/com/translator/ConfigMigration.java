@@ -21,18 +21,17 @@ class ConfigMigration
 	static final String CONFIG_GROUP = "translator-enhanced";
 	static final String MARKER = "migratedFromTranslatorConfig";
 
-	private static final Migration[] MIGRATIONS =
+	// legacy key -> current key. The original plugin used very different names for the
+	// dialogue/menu toggles; keep the mapping explicit so upgrades do not silently reset
+	// the user's choices.
+	static final Migration[] MIGRATIONS =
 	{
-		new Migration("SelectLanguage", "spanish"),
-		new Migration("enableOSRSTextCollection", "false"),
-		new Migration("translateMenuOptions", "true"),
-		// NPC, item and object names stay off by default. They were often enabled in the
-		// original plugin, but translating names is confusing during trading and guides.
-		new Migration("translateDialogues", "true"),
-		new Migration("translateDialogueOptions", "false"),
-		new Migration("translateQuestGuide", "true"),
-		new Migration("captureInterfaceTexts", "false"),
-		new Migration("useLocalCorrections", "true"),
+		new Migration("SelectLanguage", "SelectLanguage", "spanish"),
+		new Migration("enableOSRSTextCollection", "enableOSRSTextCollection", "false"),
+		new Migration("translateWidgets", "translateDialogues", "true"),
+		new Migration("translateWidgetsOptions", "translateDialogueOptions", "false"),
+		new Migration("translateMenuEntries", "translateMenuOptions", "true"),
+		new Migration("translateQuestGuide", "translateQuestGuide", "true"),
 	};
 
 	private final ConfigManager configManager;
@@ -54,7 +53,7 @@ class ConfigMigration
 
 		for (Migration migration : MIGRATIONS)
 		{
-			String legacy = configManager.getConfiguration(LEGACY_GROUP, migration.key);
+			String legacy = configManager.getConfiguration(LEGACY_GROUP, migration.legacyKey);
 			if (legacy == null)
 			{
 				continue;
@@ -77,15 +76,27 @@ class ConfigMigration
 		}
 	}
 
-	private static final class Migration
+	static final class Migration
 	{
+		private final String legacyKey;
 		private final String key;
 		private final String defaultValue;
 
-		private Migration(String key, String defaultValue)
+		private Migration(String legacyKey, String key, String defaultValue)
 		{
+			this.legacyKey = legacyKey;
 			this.key = key;
 			this.defaultValue = defaultValue;
+		}
+
+		String legacyKey()
+		{
+			return legacyKey;
+		}
+
+		String key()
+		{
+			return key;
 		}
 	}
 }

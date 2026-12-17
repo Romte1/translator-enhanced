@@ -31,7 +31,6 @@ import net.runelite.api.events.BeforeMenuRender;
 import net.runelite.api.events.BeforeRender;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.MenuEntryAdded;
-import net.runelite.api.events.MenuOpened;
 import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.events.VarbitChanged;
@@ -110,6 +109,8 @@ public class TranslatorPlugin extends Plugin
 
 	private final Set<TranslationType> loading = ConcurrentHashMap.newKeySet();
 
+	private final AtomicInteger loadEpoch = new AtomicInteger();
+
 	private boolean starting;
 
 	@Provides
@@ -150,8 +151,10 @@ public class TranslatorPlugin extends Plugin
 	@Override
 	protected void shutDown()
 	{
-		widgetTranslator.restoreDialogue();
-		widgetTranslator.resetDialogue();
+		widgetTranslator.restoreAll();
+		widgetTranslator.resetAll();
+
+		interfaceCapture.setExecutor(null);
 
 		if (collectionTask != null)
 		{
@@ -171,6 +174,7 @@ public class TranslatorPlugin extends Plugin
 			collector = null;
 		}
 
+		loadEpoch.incrementAndGet();
 		loading.clear();
 	}
 
@@ -191,10 +195,11 @@ public class TranslatorPlugin extends Plugin
 		{
 			case "SelectLanguage":
 				store.setLanguage(config.selectLanguage());
+				loadEpoch.incrementAndGet();
 				loading.clear();
 				menuTranslator.reset();
-				widgetTranslator.restoreDialogue();
-				widgetTranslator.resetDialogue();
+				widgetTranslator.restoreAll();
+				widgetTranslator.resetAll();
 				reloadEnabledTranslations();
 				break;
 
@@ -203,7 +208,17 @@ public class TranslatorPlugin extends Plugin
 				updateCollectionTask();
 				break;
 
+			case "captureInterfaceTexts":
+				break;
+
+			case "questHelperIntegration":
+				widgetTranslator.restoreDialogueOptions();
+				break;
+
 			case "useOnlineInterfaceTranslations":
+			case "useOnlineMenuTranslations":
+			case "useOnlineDialogueTranslations":
+			case "useLocalCorrections":
 				resetTranslations();
 				break;
 
@@ -218,7 +233,7 @@ public class TranslatorPlugin extends Plugin
 			default:
 				menuTranslator.setEnabled(settings.anyMenuTranslationEnabled());
 				menuTranslator.reset();
-				reloadEnabledTranslations();
+				resetTranslations();
 				break;
 		}
 	}
@@ -227,12 +242,6 @@ public class TranslatorPlugin extends Plugin
 	public void onMenuEntryAdded(MenuEntryAdded event)
 	{
 		menuTranslator.collect(event.getMenuEntry());
-	}
-
-	@Subscribe
-	public void onMenuOpened(MenuOpened event)
-	{
-		menuTranslator.translateMenu(event.getMenuEntries());
 	}
 
 	@Subscribe(priority = 1000f)
@@ -279,6 +288,7 @@ public class TranslatorPlugin extends Plugin
 
 	private void reloadEnabledTranslations()
 	{
+		int epoch = loadEpoch.get();
 		for (TranslationType type : settings.enabledTypes())
 		{
 			if (store.isLoaded(type) || !loading.add(type))
@@ -298,7 +308,10 @@ public class TranslatorPlugin extends Plugin
 				}
 				finally
 				{
-					loading.remove(type);
+					if (epoch == loadEpoch.get())
+					{
+						loading.remove(type);
+					}
 				}
 			});
 		}
@@ -306,11 +319,12 @@ public class TranslatorPlugin extends Plugin
 
 	private void resetTranslations()
 	{
+		loadEpoch.incrementAndGet();
 		loading.clear();
 		store.clear();
 		menuTranslator.reset();
-		widgetTranslator.restoreDialogue();
-		widgetTranslator.resetDialogue();
+		widgetTranslator.restoreAll();
+		widgetTranslator.resetAll();
 		reloadEnabledTranslations();
 	}
 

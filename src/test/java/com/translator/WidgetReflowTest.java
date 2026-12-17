@@ -38,6 +38,26 @@ public class WidgetReflowTest
 	}
 
 	@Test
+	public void wrapSplitsWordsLongerThanTheBudget()
+	{
+		List<String> lines = WidgetReflow.wrap("abcdefghij", 5);
+
+		for (String line : lines)
+		{
+			assertTrue("line too long: " + line, WidgetReflow.visibleLength(line) <= 5);
+		}
+	}
+
+	@Test
+	public void wrapKeepsAnEmptyInputLine()
+	{
+		List<String> lines = WidgetReflow.wrap("", 10);
+
+		assertEquals(1, lines.size());
+		assertEquals("", lines.get(0));
+	}
+
+	@Test
 	public void wrapKeepsShortTextInOneLine()
 	{
 		List<String> lines = WidgetReflow.wrap("Teleport to Falador.", 60);

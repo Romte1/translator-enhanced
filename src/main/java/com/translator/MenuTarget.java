@@ -1,5 +1,8 @@
 package com.translator;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 /**
  * A parsed right click menu target.
  *
@@ -18,6 +21,8 @@ package com.translator;
  */
 final class MenuTarget
 {
+	private static final Pattern CORE_SUFFIX = Pattern.compile("\\s+\\((?:\\d+|level-\\d+)\\)$");
+
 	private final String prefix;
 	private final String name;
 	private final String suffix;
@@ -116,8 +121,8 @@ final class MenuTarget
 
 	private int coreSuffixStart()
 	{
-		int suffixStart = name.indexOf(" (");
-		return suffixStart > 0 ? suffixStart : -1;
+		Matcher matcher = CORE_SUFFIX.matcher(name);
+		return matcher.find() && matcher.start() > 0 ? matcher.start() : -1;
 	}
 
 	/**

@@ -51,6 +51,7 @@ one by one in `Menus`.
 | Text | Chatbox: dialogues | **on** |
 | Text | Chatbox: dialogue options | off |
 | Text | Quest Helper integration | off |
+| Text | Download dialogue translations | **on** |
 | Journals | Translate journals | **on** |
 | Journals | Capture untranslated | off |
 | Journals | Download translations | **on** |

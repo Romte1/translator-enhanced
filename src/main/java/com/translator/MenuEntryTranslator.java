@@ -39,6 +39,7 @@ class MenuEntryTranslator
 	private final TranslatorConfig config;
 	private final TranslationStore store;
 	private final TranslatorAPI api;
+	private final TranslationSettings settings;
 
 	/**
 	 * Cached result of {@link TranslationSettings#anyMenuTranslationEnabled()}, updated on
@@ -55,14 +56,24 @@ class MenuEntryTranslator
 	 * time on the next frame and, because a few upstream entries are indexed by an already
 	 * translated string, {@code Use} turned into {@code Usar} and then into {@code usar}.</p>
 	 */
-	private Map<MenuEntry, String[]> appliedTexts = new IdentityHashMap<>();
+	private Map<MenuEntry, EntryState> states = new IdentityHashMap<>();
+
+	private static final class EntryState
+	{
+		private String originalOption;
+		private String translatedOption;
+		private String originalTarget;
+		private String translatedTarget;
+	}
 
 	@Inject
-	MenuEntryTranslator(TranslatorConfig config, TranslationStore store, TranslatorAPI api)
+	MenuEntryTranslator(TranslatorConfig config, TranslationStore store, TranslatorAPI api,
+		TranslationSettings settings)
 	{
 		this.config = config;
 		this.store = store;
 		this.api = api;
+		this.settings = settings;
 	}
 
 	void setEnabled(boolean enabled)
@@ -75,7 +86,29 @@ class MenuEntryTranslator
 	 */
 	void reset()
 	{
-		appliedTexts.clear();
+		restoreOpenEntries();
+		states.clear();
+	}
+
+	private void restoreOpenEntries()
+	{
+		for (Map.Entry<MenuEntry, EntryState> entry : states.entrySet())
+		{
+			MenuEntry menuEntry = entry.getKey();
+			EntryState state = entry.getValue();
+			if (state.translatedOption != null
+				&& equals(menuEntry.getOption(), state.translatedOption)
+				&& state.originalOption != null)
+			{
+				menuEntry.setOption(state.originalOption);
+			}
+			if (state.translatedTarget != null
+				&& equals(menuEntry.getTarget(), state.translatedTarget)
+				&& state.originalTarget != null)
+			{
+				menuEntry.setTarget(state.originalTarget);
+			}
+		}
 	}
 
 	// Other plugins match English options on click.
@@ -93,8 +126,10 @@ class MenuEntryTranslator
 		}
 
 		String option = entry.getOption();
-		String original = option == null
-			? null
+		EntryState state = states.get(entry);
+		String original = state != null && state.originalOption != null
+			&& equals(option, state.translatedOption)
+			? state.originalOption
 			: store.lookupOriginal(TranslationType.MENU_OPTION, option);
 		String translatedLookup = store.lookup(TranslationType.MENU_OPTION, "Lookup");
 		if (entry.getType() == MenuAction.RUNELITE_PLAYER
@@ -109,21 +144,24 @@ class MenuEntryTranslator
 	}
 
 	/**
-	 * Translates every entry of the menu about to be rendered, at most once per entry state.
+	 * Translates every entry of the menu about to be rendered, at most once per field state.
+	 * Fields are tracked independently so another plugin changing only the target does not
+	 * cause the already translated option to be translated a second time.
 	 */
 	void translateMenu(MenuEntry[] entries)
 	{
 		if (!enabled || entries == null || entries.length == 0)
 		{
-			if (!appliedTexts.isEmpty())
+			if (!states.isEmpty())
 			{
-				appliedTexts.clear();
+				restoreOpenEntries();
+				states.clear();
 			}
 			return;
 		}
 
-		Map<MenuEntry, String[]> previous = appliedTexts;
-		Map<MenuEntry, String[]> current = new IdentityHashMap<>(entries.length);
+		Map<MenuEntry, EntryState> previous = states;
+		Map<MenuEntry, EntryState> current = new IdentityHashMap<>(entries.length);
 
 		for (MenuEntry entry : entries)
 		{
@@ -132,22 +170,40 @@ class MenuEntryTranslator
 				continue;
 			}
 
-			String option = entry.getOption();
-			String target = entry.getTarget();
-			String[] applied = previous.get(entry);
-
-			// translate only when the entry is new or its text changed since we touched it
-			if (applied == null || !equals(applied[0], option) || !equals(applied[1], target))
+			EntryState state = previous.get(entry);
+			if (state == null)
 			{
-				translateOption(entry);
-				translateTarget(entry);
+				state = new EntryState();
+				state.originalOption = entry.getOption();
+				state.originalTarget = entry.getTarget();
+			}
+			else
+			{
+				String option = entry.getOption();
+				if (state.translatedOption != null
+					&& !equals(option, state.translatedOption)
+					&& !equals(option, state.originalOption))
+				{
+					state.originalOption = option;
+					state.translatedOption = null;
+				}
+				String target = entry.getTarget();
+				if (state.translatedTarget != null
+					&& !equals(target, state.translatedTarget)
+					&& !equals(target, state.originalTarget))
+				{
+					state.originalTarget = target;
+					state.translatedTarget = null;
+				}
 			}
 
-			current.put(entry, new String[]{entry.getOption(), entry.getTarget()});
+			translateOption(entry, state);
+			translateTarget(entry, state);
+			current.put(entry, state);
 		}
 
 		// replacing the map also drops entries that are no longer in the menu
-		appliedTexts = current;
+		states = current;
 	}
 
 	private static boolean equals(String a, String b)
@@ -155,13 +211,10 @@ class MenuEntryTranslator
 		return a == null ? b == null : a.equals(b);
 	}
 
-	/**
-	 * Queues the english option for the opt-in data collection. Called when the entry is
-	 * added, so the collected text is always the untranslated one.
-	 */
 	void collect(MenuEntry entry)
 	{
-		if (entry == null || !config.enableTextCapture())
+		if (entry == null || !config.enableTextCapture()
+			|| !store.isLoaded(TranslationType.MENU_OPTION))
 		{
 			return;
 		}
@@ -173,64 +226,110 @@ class MenuEntryTranslator
 		}
 	}
 
-	private void translateOption(MenuEntry entry)
+	private void translateOption(MenuEntry entry, EntryState state)
 	{
 		if (!config.translateMenuOptions())
 		{
+			if (state.translatedOption != null
+				&& equals(entry.getOption(), state.translatedOption)
+				&& state.originalOption != null)
+			{
+				entry.setOption(state.originalOption);
+			}
+			state.translatedOption = null;
 			return;
 		}
 
 		String option = entry.getOption();
 		if (option == null || option.isEmpty())
 		{
+			state.translatedOption = option;
 			return;
+		}
+		if (state.translatedOption != null && equals(option, state.translatedOption))
+		{
+			return;
+		}
+		if (state.originalOption == null || !equals(option, state.originalOption))
+		{
+			state.originalOption = option;
 		}
 
 		String translated = store.lookup(TranslationType.MENU_OPTION, option);
 		if (translated == null || translated.equals(option))
 		{
+			state.translatedOption = option;
 			return;
 		}
 
 		entry.setOption(translated);
+		state.translatedOption = translated;
 	}
 
-	private void translateTarget(MenuEntry entry)
+	private void translateTarget(MenuEntry entry, EntryState state)
 	{
 		TranslationType type = typeFor(entry);
 		if (type == null || !isEnabled(type))
 		{
+			if (state.translatedTarget != null
+				&& equals(entry.getTarget(), state.translatedTarget)
+				&& state.originalTarget != null)
+			{
+				entry.setTarget(state.originalTarget);
+			}
+			state.translatedTarget = null;
 			return;
 		}
 
-		MenuTarget target = MenuTarget.parse(entry.getTarget());
+		String rawTarget = entry.getTarget();
+		if (rawTarget == null || rawTarget.isEmpty())
+		{
+			state.translatedTarget = rawTarget;
+			return;
+		}
+		if (state.translatedTarget != null && equals(rawTarget, state.translatedTarget))
+		{
+			return;
+		}
+		if (state.originalTarget == null || !equals(rawTarget, state.originalTarget))
+		{
+			state.originalTarget = rawTarget;
+		}
+
+		MenuTarget target = MenuTarget.parse(rawTarget);
 		if (target == null)
 		{
+			state.translatedTarget = rawTarget;
 			return;
 		}
 
 		// always try the full name first: "Clue scroll (easy)" is a name, not a suffix
 		String translated = lookup(type, target.getName());
-		if (translated != null && !translated.equals(target.getName()))
+		if (translated == null || translated.equals(target.getName()))
 		{
-			entry.setTarget(target.withName(translated));
-			return;
+			// fall back only to a trailing stack/level amount, not any parenthesized name
+			String core = target.getCoreName();
+			if (core == null)
+			{
+				state.translatedTarget = rawTarget;
+				return;
+			}
+			translated = lookup(type, core);
+			if (translated == null || translated.equals(core))
+			{
+				state.translatedTarget = rawTarget;
+				return;
+			}
+			translated = translated + target.getCoreSuffix();
 		}
 
-		// fall back to the name without its "(2)" / "(level-2)" suffix
-		String core = target.getCoreName();
-		if (core == null)
+		if (translated.equals(rawTarget))
 		{
+			state.translatedTarget = rawTarget;
 			return;
 		}
-
-		translated = lookup(type, core);
-		if (translated == null || translated.equals(core))
-		{
-			return;
-		}
-
-		entry.setTarget(target.withName(translated + target.getCoreSuffix()));
+		entry.setTarget(target.withName(translated));
+		state.translatedTarget = entry.getTarget();
 	}
 
 	/**
@@ -355,16 +454,8 @@ class MenuEntryTranslator
 
 	private boolean isEnabled(TranslationType type)
 	{
-		switch (type)
-		{
-			case NPC:
-				return config.translateNpcNames();
-			case ITEM:
-				return config.translateItemNames();
-			case OBJECT:
-				return config.translateObjectNames();
-			default:
-				return false;
-		}
+		return type == TranslationType.NPC || type == TranslationType.ITEM || type == TranslationType.OBJECT
+			? settings.isEnabled(type)
+			: false;
 	}
 }

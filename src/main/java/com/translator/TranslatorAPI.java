@@ -22,11 +22,13 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.StringReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -52,6 +54,7 @@ class TranslatorAPI
 	private static final Pattern SHA_256 = Pattern.compile("[a-fA-F0-9]{64}");
 	private static final int MAX_MANIFEST_BYTES = 1_000_000;
 	private static final int MAX_TRANSLATION_BYTES = 16 * 1024 * 1024;
+	private static final int MAX_LEGACY_TRANSLATION_BYTES = 64 * 1024 * 1024;
 
 	@Inject
 	private OkHttpClient client;
@@ -83,8 +86,22 @@ class TranslatorAPI
 			throw new IOException("invalid translation manifest", e);
 		}
 
-		if (manifest == null || manifest.get("schemaVersion") == null
-			|| manifest.get("schemaVersion").getAsInt() != 1)
+		int schemaVersion;
+		try
+		{
+			JsonElement schemaElement = manifest == null ? null : manifest.get("schemaVersion");
+			if (schemaElement == null || !schemaElement.isJsonPrimitive()
+				|| !schemaElement.getAsJsonPrimitive().isNumber())
+			{
+				throw new IOException("unsupported translation manifest");
+			}
+			schemaVersion = schemaElement.getAsInt();
+		}
+		catch (RuntimeException e)
+		{
+			throw new IOException("unsupported translation manifest", e);
+		}
+		if (schemaVersion != 1)
 		{
 			throw new IOException("unsupported translation manifest");
 		}
@@ -96,49 +113,55 @@ class TranslatorAPI
 		}
 
 		String path = "translations/" + type.fileName() + "/" + lang + ".txt";
-		JsonElement hashElement = filesElement.getAsJsonObject().get(path);
-		if (hashElement == null || !SHA_256.matcher(hashElement.getAsString()).matches())
+		String expected;
+		try
 		{
-			throw new IOException("missing SHA-256 for " + path);
+			JsonElement hashElement = filesElement.getAsJsonObject().get(path);
+			if (hashElement == null || !hashElement.isJsonPrimitive()
+				|| !hashElement.getAsJsonPrimitive().isString()
+				|| !SHA_256.matcher(hashElement.getAsString()).matches())
+			{
+				throw new IOException("missing SHA-256 for " + path);
+			}
+			expected = hashElement.getAsString().toLowerCase(Locale.ROOT);
 		}
-
-		String expected = hashElement.getAsString().toLowerCase(Locale.ROOT);
+		catch (RuntimeException e)
+		{
+			throw new IOException("invalid SHA-256 for " + path, e);
+		}
 		byte[] bytes = downloadBytes(String.format(CURATED_FILE_URL, path), MAX_TRANSLATION_BYTES);
 		if (!sha256(bytes).equals(expected))
 		{
 			throw new IOException("SHA-256 mismatch for " + path);
 		}
 
-		writeCache(cache, bytes);
-
+		Map<String, String> parsed;
 		try (InputStream in = new ByteArrayInputStream(bytes);
 			 Reader reader = new InputStreamReader(in, StandardCharsets.UTF_8))
 		{
-			return TranslationStore.parse(reader);
+			parsed = TranslationStore.parse(reader);
 		}
+		if (parsed.isEmpty())
+		{
+			throw new IOException("empty translation file " + path);
+		}
+		writeCache(cache, bytes);
+		return parsed;
 	}
 
 	private Map<String, String> downloadFrom(String url) throws IOException
 	{
-		Request request = new Request.Builder()
-			.method("GET", null)
-			.url(url)
-			.build();
-
-		try (Response response = client.newCall(request).execute())
+		byte[] bytes = downloadBytes(url, MAX_LEGACY_TRANSLATION_BYTES);
+		Map<String, String> parsed;
+		try (Reader reader = new StringReader(new String(bytes, StandardCharsets.UTF_8)))
 		{
-			ResponseBody responseBody = response.body();
-			if (response.code() != 200 || responseBody == null)
-			{
-				throw new IOException("failed to download " + url + ", status " + response.code());
-			}
-
-			try (InputStream in = responseBody.byteStream();
-				 Reader reader = new InputStreamReader(in, StandardCharsets.UTF_8))
-			{
-				return TranslationStore.parse(reader);
-			}
+			parsed = TranslationStore.parse(reader);
 		}
+		if (parsed.isEmpty())
+		{
+			throw new IOException("empty translation file " + url);
+		}
+		return parsed;
 	}
 
 	private byte[] downloadBytes(String url, int maximumBytes) throws IOException
@@ -260,8 +283,9 @@ class TranslatorAPI
 			return;
 		}
 
+		Set<String> snapshot = new HashSet<>(collectedTexts);
 		JsonArray body = new JsonArray();
-		for (String entry : collectedTexts)
+		for (String entry : snapshot)
 		{
 			int separator = entry.indexOf(';');
 			if (separator <= 0 || separator == entry.length() - 1)
@@ -278,7 +302,7 @@ class TranslatorAPI
 
 		if (body.size() == 0)
 		{
-			collectedTexts.clear();
+			collectedTexts.removeAll(snapshot);
 			return;
 		}
 
@@ -290,10 +314,14 @@ class TranslatorAPI
 
 		try (Response response = client.newCall(request).execute())
 		{
-			if (response.code() != 200)
+			if (response.code() != 200 || !response.request().url().isHttps())
 			{
 				throw new IOException("failed to send collected texts, got status " + response.code());
 			}
 		}
+
+		// Remove only the snapshot we actually sent; texts collected while the request
+		// was in flight remain queued for the next flush.
+		collectedTexts.removeAll(snapshot);
 	}
 }

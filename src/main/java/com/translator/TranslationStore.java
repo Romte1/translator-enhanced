@@ -16,9 +16,12 @@ import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
@@ -67,38 +70,36 @@ class TranslationStore
 
 	private Filepath directory;
 
-	private final Map<TranslationType, Map<String, String>> dictionaries = new ConcurrentHashMap<>();
+	private final Map<TranslationType, LoadedDictionary> loaded = new ConcurrentHashMap<>();
+	private final Object stateLock = new Object();
 
 	/**
-	 * Entries prefixed with {@code re:} in the translation files, applied to texts that have no
-	 * exact match. Needed for strings with numbers: {@code <col=800000>Combat Level 10<br>}.
+	 * Immutable snapshot of one loaded dictionary and all its derived indexes. Replacing the
+	 * snapshot atomically avoids readers seeing a new dictionary with old or empty indexes.
 	 */
-	private final Map<TranslationType, List<PatternTranslation>> patterns = new ConcurrentHashMap<>();
+	private static final class LoadedDictionary
+	{
+		private final Map<String, String> dictionary;
+		private final List<PatternTranslation> patterns;
+		private final Map<String, String> reverse;
+		private final Map<String, String> signatures;
+		private final Map<String, String> annotated;
+		private final Map<String, String> annotatedSignatures;
+		private final Map<String, String> diaryFragments;
+		private final Map<String, String> diaryFragmentOriginals;
 
-	/**
-	 * Translation to original text, used to recover the english text of a widget that was
-	 * already translated by a previous session or plugin version.
-	 */
-	private final Map<TranslationType, Map<String, String>> reverse = new ConcurrentHashMap<>();
-
-	/**
-	 * Keys and values compared without tags or spaces, used when the exact text does not match.
-	 * The game moves {@code <br>} around when a line is re-rendered, so the same task can arrive
-	 * with or without the break.
-	 */
-	private final Map<TranslationType, Map<String, String>> signatures = new ConcurrentHashMap<>();
-
-	private final Map<TranslationType, Map<String, String>> annotated = new ConcurrentHashMap<>();
-
-	private final Map<TranslationType, Map<String, String>> annotatedSignatures = new ConcurrentHashMap<>();
-
-	/**
-	 * Pieces of a diary task that RuneLite split across several widgets. They are kept
-	 * separate from the normal dictionary so a bare fragment can never be translated before
-	 * the built-in diary plugin has added its requirement block.
-	 */
-	private final Map<TranslationType, Map<String, String>> diaryFragments = new ConcurrentHashMap<>();
-	private final Map<TranslationType, Map<String, String>> diaryFragmentOriginals = new ConcurrentHashMap<>();
+		private LoadedDictionary(Map<String, String> dictionary, List<PatternTranslation> patterns)
+		{
+			this.dictionary = Collections.unmodifiableMap(new LinkedHashMap<>(dictionary));
+			this.patterns = Collections.unmodifiableList(new ArrayList<>(patterns));
+			this.reverse = Collections.unmodifiableMap(buildReverse(this.dictionary));
+			this.signatures = Collections.unmodifiableMap(buildSignatures(this.dictionary));
+			this.annotated = Collections.unmodifiableMap(buildAnnotated(this.dictionary));
+			this.annotatedSignatures = Collections.unmodifiableMap(buildAnnotatedSignatures(this.dictionary));
+			this.diaryFragments = Collections.unmodifiableMap(buildDiaryFragments(this.dictionary));
+			this.diaryFragmentOriginals = Collections.unmodifiableMap(buildReverse(this.diaryFragments));
+		}
+	}
 
 	/**
 	 * Language the loaded dictionaries belong to. Bumped on every language change so a slow
@@ -121,16 +122,12 @@ class TranslationStore
 
 	void setLanguage(TranslatorConfig.Language language)
 	{
-		this.language = language;
-		generation.incrementAndGet();
-		dictionaries.clear();
-		patterns.clear();
-		reverse.clear();
-		signatures.clear();
-		annotated.clear();
-		annotatedSignatures.clear();
-		diaryFragments.clear();
-		diaryFragmentOriginals.clear();
+		synchronized (stateLock)
+		{
+			this.language = language;
+			generation.incrementAndGet();
+			loaded.clear();
+		}
 	}
 
 	void setDirectory(Filepath directory)
@@ -140,7 +137,7 @@ class TranslationStore
 
 	boolean isLoaded(TranslationType type)
 	{
-		return dictionaries.containsKey(type);
+		return loaded.containsKey(type);
 	}
 
 	/**
@@ -148,15 +145,11 @@ class TranslationStore
 	 */
 	void clear()
 	{
-		generation.incrementAndGet();
-		dictionaries.clear();
-		patterns.clear();
-		reverse.clear();
-		signatures.clear();
-		annotated.clear();
-		annotatedSignatures.clear();
-		diaryFragments.clear();
-		diaryFragmentOriginals.clear();
+		synchronized (stateLock)
+		{
+			generation.incrementAndGet();
+			loaded.clear();
+		}
 	}
 
 	/**
@@ -166,19 +159,24 @@ class TranslationStore
 	 */
 	void load(TranslationType type) throws IOException
 	{
-		TranslatorConfig.Language language = this.language;
-		int generation = this.generation.get();
+		TranslatorConfig.Language language;
+		int generation;
+		synchronized (stateLock)
+		{
+			language = this.language;
+			generation = this.generation.get();
+		}
 
-		Map<String, String> merged;
-		int downloaded;
+		Map<String, String> merged = new LinkedHashMap<>();
 		Filepath cache = cachePath(type, language);
 
 		if (type.isCurated())
 		{
-			merged = new HashMap<>();
 			boolean online = type == TranslationType.MENU_OPTION
 				? config.useOnlineMenuTranslations()
-				: config.useOnlineInterfaceTranslations();
+				: type == TranslationType.DIALOGUE
+					? config.useOnlineDialogueTranslations()
+					: config.useOnlineInterfaceTranslations();
 
 			if (type == TranslationType.DIALOGUE && online)
 			{
@@ -220,56 +218,55 @@ class TranslationStore
 			{
 				readCache(cache, merged);
 			}
-
-			downloaded = merged.size();
-
-			if (type == TranslationType.DIALOGUE)
-			{
-				writeCache(cache, merged);
-			}
 		}
 		else
 		{
 			try
 			{
-				merged = new HashMap<>(api.download(type, language));
+				merged = new LinkedHashMap<>(api.download(type, language));
 				writeCache(cache, merged);
 			}
 			catch (IOException e)
 			{
-				merged = new HashMap<>();
 				readCache(cache, merged);
 				if (merged.isEmpty())
 				{
 					throw e;
 				}
 			}
-			downloaded = merged.size();
 		}
 
 		int overrides = applyOverrides(merged, language);
 		addTrimmedAliases(merged);
 		addColourCloseAliases(merged);
-		List<PatternTranslation> compiled = extractPatterns(merged, type);
-
-		if (generation != this.generation.get())
+		if (merged.isEmpty())
 		{
-			log.debug("discarding {} translations for {}: the language changed while loading",
-				downloaded, type.fileName());
-			return;
+			throw new IOException("no translations available for " + language + "/" + type.fileName());
+		}
+		Map<String, String> cacheEntries = type == TranslationType.DIALOGUE
+			? new LinkedHashMap<>(merged)
+			: null;
+		List<PatternTranslation> compiled = extractPatterns(merged, type);
+		LoadedDictionary state = new LoadedDictionary(merged, compiled);
+
+		synchronized (stateLock)
+		{
+			if (language != this.language || generation != this.generation.get())
+			{
+				log.debug("discarding {} translations for {}: the language changed while loading",
+					merged.size(), type.fileName());
+				return;
+			}
+
+			if (type == TranslationType.DIALOGUE)
+			{
+				writeCache(cache, cacheEntries);
+			}
+			loaded.put(type, state);
 		}
 
-		dictionaries.put(type, Collections.unmodifiableMap(merged));
-		patterns.put(type, compiled);
-		reverse.put(type, buildReverse(merged));
-		signatures.put(type, buildSignatures(merged));
-		annotated.put(type, buildAnnotated(merged));
-		annotatedSignatures.put(type, buildAnnotatedSignatures(merged));
-		Map<String, String> fragments = buildDiaryFragments(merged);
-		diaryFragments.put(type, fragments);
-		diaryFragmentOriginals.put(type, buildReverse(fragments));
 		log.info("loaded {} translations for {}/{} ({} corrections applied, {} patterns)",
-			downloaded, language, type.fileName(), overrides, compiled.size());
+			merged.size(), language, type.fileName(), overrides, compiled.size());
 	}
 
 	/**
@@ -286,12 +283,13 @@ class TranslationStore
 			return null;
 		}
 
-		Map<String, String> dictionary = dictionaries.get(type);
-		if (dictionary == null)
+		LoadedDictionary state = loaded.get(type);
+		if (state == null)
 		{
 			return null;
 		}
 
+		Map<String, String> dictionary = state.dictionary;
 		String translated = dictionary.get(text);
 		if (translated == null)
 		{
@@ -308,14 +306,14 @@ class TranslationStore
 			return translated;
 		}
 
-		Map<String, String> index = signatures.get(type);
-		translated = index == null ? null : index.get(signature(text));
+		Map<String, String> index = state.signatures;
+		translated = index.get(signature(text));
 		if (translated != null)
 		{
 			return translated;
 		}
 
-		return applyPatterns(patterns.get(type), text);
+		return applyPatterns(state.patterns, text);
 	}
 
 	/**
@@ -398,7 +396,19 @@ class TranslationStore
 		String apply(String text)
 		{
 			Matcher matcher = pattern.matcher(text);
-			return matcher.find() ? matcher.replaceAll(replacement) : null;
+			if (!matcher.find())
+			{
+				return null;
+			}
+			try
+			{
+				return matcher.replaceAll(replacement);
+			}
+			catch (RuntimeException e)
+			{
+				log.warn("invalid replacement in pattern {}: {}", pattern.pattern(), replacement, e);
+				return null;
+			}
 		}
 	}
 
@@ -511,7 +521,7 @@ class TranslationStore
 	 */
 	static void addTrimmedAliases(Map<String, String> dictionary)
 	{
-		Map<String, String> aliases = new HashMap<>();
+		Map<String, String> aliases = new LinkedHashMap<>();
 		for (Map.Entry<String, String> entry : dictionary.entrySet())
 		{
 			String key = entry.getKey();
@@ -579,11 +589,12 @@ class TranslationStore
 			return null;
 		}
 
-		Map<String, String> map = reverse.get(type);
-		if (map == null)
+		LoadedDictionary state = loaded.get(type);
+		if (state == null)
 		{
 			return null;
 		}
+		Map<String, String> map = state.reverse;
 
 		String original = map.get(text);
 		if (original == null)
@@ -605,15 +616,17 @@ class TranslationStore
 			return null;
 		}
 
-		Map<String, String> map = annotated.get(type);
-		String value = map == null ? null : map.get(text);
+		LoadedDictionary state = loaded.get(type);
+		if (state == null)
+		{
+			return null;
+		}
+		String value = state.annotated.get(text);
 		if (value != null)
 		{
 			return value;
 		}
-
-		Map<String, String> bySignature = annotatedSignatures.get(type);
-		return bySignature == null ? null : bySignature.get(signature(text));
+		return state.annotatedSignatures.get(signature(text));
 	}
 
 	/**
@@ -627,8 +640,8 @@ class TranslationStore
 			return null;
 		}
 
-		Map<String, String> map = diaryFragments.get(type);
-		return map == null ? null : map.get(signature(text));
+		LoadedDictionary state = loaded.get(type);
+		return state == null ? null : state.diaryFragments.get(signature(text));
 	}
 
 	/**
@@ -641,8 +654,8 @@ class TranslationStore
 			return null;
 		}
 
-		Map<String, String> map = diaryFragmentOriginals.get(type);
-		return map == null ? null : map.get(signature(text));
+		LoadedDictionary state = loaded.get(type);
+		return state == null ? null : state.diaryFragmentOriginals.get(signature(text));
 	}
 
 	/**
@@ -663,7 +676,7 @@ class TranslationStore
 
 	static Map<String, String> buildReverse(Map<String, String> dictionary)
 	{
-		Map<String, String> reversed = new HashMap<>();
+		Map<String, String> reversed = new LinkedHashMap<>();
 
 		for (Map.Entry<String, String> entry : dictionary.entrySet())
 		{
@@ -684,7 +697,8 @@ class TranslationStore
 		{
 			String key = entry.getKey();
 			String value = entry.getValue();
-			if (!key.startsWith(PATTERN_PREFIX) && value != null && !value.isEmpty())
+			if (!key.startsWith(PATTERN_PREFIX) && value != null && !value.isEmpty()
+				&& !value.equals(key))
 			{
 				reversed.putIfAbsent(signature(value), key);
 			}
@@ -695,7 +709,7 @@ class TranslationStore
 
 	private static Map<String, String> buildSignatures(Map<String, String> dictionary)
 	{
-		Map<String, String> index = new HashMap<>();
+		Map<String, String> index = new LinkedHashMap<>();
 
 		for (Map.Entry<String, String> entry : dictionary.entrySet())
 		{
@@ -710,7 +724,7 @@ class TranslationStore
 
 	static Map<String, String> buildAnnotated(Map<String, String> dictionary)
 	{
-		Map<String, String> index = new HashMap<>();
+		Map<String, String> index = new LinkedHashMap<>();
 
 		for (Map.Entry<String, String> entry : dictionary.entrySet())
 		{
@@ -733,7 +747,8 @@ class TranslationStore
 	 */
 	static Map<String, String> buildDiaryFragments(Map<String, String> dictionary)
 	{
-		Map<String, String> index = new HashMap<>();
+		Map<String, String> index = new LinkedHashMap<>();
+		Set<String> ambiguous = new HashSet<>();
 
 		for (Map.Entry<String, String> entry : dictionary.entrySet())
 		{
@@ -757,6 +772,8 @@ class TranslationStore
 			}
 
 			String requirements = key.substring(annotation);
+			String targetRequirements = value.substring(valueAnnotation);
+			int[] boundaries = alignBoundaries(sourceWords, targetWords);
 			for (int start = 0; start < sourceWords.length; start++)
 			{
 				for (int end = start + 1; end <= sourceWords.length; end++)
@@ -766,20 +783,18 @@ class TranslationStore
 						continue;
 					}
 
-					int targetStart = (int) Math.round((double) start / sourceWords.length * targetWords.length);
-					int targetEnd = (int) Math.round((double) end / sourceWords.length * targetWords.length);
-					targetStart = Math.max(0, Math.min(targetWords.length, targetStart));
-					targetEnd = Math.max(targetStart, Math.min(targetWords.length, targetEnd));
-					if (targetStart == targetEnd)
+					int targetStart = boundaries[start];
+					int targetEnd = boundaries[end];
+					if (targetStart >= targetEnd)
 					{
 						continue;
 					}
 
 					String sourcePart = joinWords(sourceWords, start, end);
 					String targetPart = joinWords(targetWords, targetStart, targetEnd);
-					addDiaryFragment(index, sourcePart, "<col=000000>" + targetPart);
-					addDiaryFragment(index, sourcePart + requirements,
-						"<col=000000>" + targetPart + requirements);
+					addDiaryFragment(index, ambiguous, sourcePart, "<col=000000>" + targetPart);
+					addDiaryFragment(index, ambiguous, sourcePart + requirements,
+						"<col=000000>" + targetPart + targetRequirements);
 				}
 			}
 		}
@@ -787,14 +802,100 @@ class TranslationStore
 		return index;
 	}
 
-	private static void addDiaryFragment(Map<String, String> index, String source, String target)
+	private static void addDiaryFragment(Map<String, String> index, Set<String> ambiguous,
+		String source, String target)
 	{
 		if (WidgetReflow.visibleText(source).length() < 8)
 		{
 			return;
 		}
 
-		index.putIfAbsent(signature(source), target);
+		String key = signature(source);
+		if (ambiguous.contains(key))
+		{
+			return;
+		}
+		String existing = index.get(key);
+		if (existing == null)
+		{
+			index.put(key, target);
+		}
+		else if (!existing.equals(target))
+		{
+			// Conflicting fragments from different tasks cannot be resolved safely; leave
+			// them untranslated instead of picking an arbitrary HashMap winner.
+			index.remove(key);
+			ambiguous.add(key);
+		}
+	}
+
+	private static int[] alignBoundaries(String[] source, String[] target)
+	{
+		int[] boundaries = new int[source.length + 1];
+		for (int i = 0; i < boundaries.length; i++)
+		{
+			boundaries[i] = -1;
+		}
+		boundaries[0] = 0;
+		boundaries[source.length] = target.length;
+
+		int nextTarget = 0;
+		for (int i = 0; i < source.length; i++)
+		{
+			String token = normalizeToken(source[i]);
+			if (token.isEmpty())
+			{
+				continue;
+			}
+			for (int j = nextTarget; j < target.length; j++)
+			{
+				if (token.equals(normalizeToken(target[j])))
+				{
+					if (boundaries[i] < 0)
+					{
+						boundaries[i] = j;
+					}
+					boundaries[i + 1] = j + 1;
+					nextTarget = j + 1;
+					break;
+				}
+			}
+		}
+
+		int previous = -1;
+		for (int i = 0; i < boundaries.length; i++)
+		{
+			if (boundaries[i] < 0)
+			{
+				continue;
+			}
+			if (previous >= 0)
+			{
+				for (int k = previous + 1; k < i; k++)
+				{
+					boundaries[k] = boundaries[previous]
+						+ (int) Math.round((double) (boundaries[i] - boundaries[previous])
+							* (k - previous) / (i - previous));
+				}
+			}
+			previous = i;
+		}
+
+		// With no shared token at all, fall back to proportional word alignment.
+		if (previous < 0)
+		{
+			for (int i = 0; i < boundaries.length; i++)
+			{
+				boundaries[i] = (int) Math.round((double) i / source.length * target.length);
+			}
+		}
+		return boundaries;
+	}
+
+	private static String normalizeToken(String token)
+	{
+		return token.toLowerCase(java.util.Locale.ROOT)
+			.replaceAll("[^\\p{L}\\p{N}']", "");
 	}
 
 	private static String joinWords(String[] words, int from, int to)
@@ -813,7 +914,7 @@ class TranslationStore
 
 	static Map<String, String> buildAnnotatedSignatures(Map<String, String> dictionary)
 	{
-		Map<String, String> index = new HashMap<>();
+		Map<String, String> index = new LinkedHashMap<>();
 
 		for (Map.Entry<String, String> entry : dictionary.entrySet())
 		{
@@ -837,7 +938,7 @@ class TranslationStore
 	 */
 	static void addColourCloseAliases(Map<String, String> dictionary)
 	{
-		Map<String, String> aliases = new HashMap<>();
+		Map<String, String> aliases = new LinkedHashMap<>();
 
 		for (Map.Entry<String, String> entry : dictionary.entrySet())
 		{
@@ -870,7 +971,7 @@ class TranslationStore
 	 */
 	static Map<String, String> parse(Reader reader) throws IOException
 	{
-		Map<String, String> dictionary = new HashMap<>();
+		Map<String, String> dictionary = new LinkedHashMap<>();
 		BufferedReader bufferedReader = new BufferedReader(reader);
 		String line;
 		while ((line = bufferedReader.readLine()) != null)

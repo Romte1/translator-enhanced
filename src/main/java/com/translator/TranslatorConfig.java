@@ -193,6 +193,19 @@ public interface TranslatorConfig extends Config
 		return false;
 	}
 
+	@ConfigItem(
+		keyName = "useOnlineDialogueTranslations",
+		name = "Download dialogue translations",
+		description = "Keep the dialogue dictionary updated without a plugin update.<br>" +
+			"Turn it off to use only the last cached copy.",
+		position = 4,
+		section = TEXT_SECTION
+	)
+	default boolean useOnlineDialogueTranslations()
+	{
+		return true;
+	}
+
 	@ConfigSection(
 		position = 4,
 		name = "Journals",

@@ -9,6 +9,7 @@ import javax.inject.Singleton;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.file.StandardOpenOption;
+import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -52,6 +53,8 @@ class InterfaceTextCapture
 
 	private final AtomicBoolean flushScheduled = new AtomicBoolean();
 
+	private final Map<String, Long> retryAfter = new ConcurrentHashMap<>();
+
 	private Filepath directory;
 
 	private ExecutorService executor;
@@ -71,7 +74,14 @@ class InterfaceTextCapture
 	void setExecutor(ExecutorService executor)
 	{
 		this.executor = executor;
-		if (executor != null && !pending.isEmpty())
+		if (executor == null)
+		{
+			// A cancelled executor may never run an accepted flush task, so its finally
+			// block will not clear this flag. Reset it for the next start.
+			flushScheduled.set(false);
+			return;
+		}
+		if (!pending.isEmpty())
 		{
 			scheduleFlush();
 		}
@@ -91,8 +101,23 @@ class InterfaceTextCapture
 			return;
 		}
 
+		if (!isSafeText(text))
+		{
+			return;
+		}
+
 		Filepath file = directory.join("untranslated").join(language + ".txt");
 		String key = file + "\u0000" + text;
+
+		Long retry = retryAfter.get(key);
+		if (retry != null)
+		{
+			if (System.currentTimeMillis() < retry)
+			{
+				return;
+			}
+			retryAfter.remove(key);
+		}
 
 		if (captured.contains(key) || !queued.add(key))
 		{
@@ -143,14 +168,22 @@ class InterfaceTextCapture
 						StandardOpenOption.CREATE, StandardOpenOption.APPEND);
 					captured.add(capture.key);
 					queued.remove(capture.key);
+					retryAfter.remove(capture.key);
+					writeFailed = false;
 				}
 				catch (IOException e)
 				{
 					queued.remove(capture.key);
+					retryAfter.put(capture.key, System.currentTimeMillis() + 10_000L);
 					if (!writeFailed)
 					{
 						writeFailed = true;
 						log.warn("failed to write untranslated interface texts to {}",
+							capture.file, e);
+					}
+					else
+					{
+						log.debug("still failing to write untranslated interface texts to {}",
 							capture.file, e);
 					}
 				}
@@ -198,6 +231,19 @@ class InterfaceTextCapture
 		{
 			log.debug("failed to read existing untranslated texts from {}", file, e);
 		}
+	}
+
+	/**
+	 * The contribution file is one {@code text;} per line and lines starting with # are
+	 * comments. Reject texts that cannot be represented without corrupting that format.
+	 */
+	static boolean isSafeText(String text)
+	{
+		return text != null && !text.isEmpty()
+			&& text.indexOf(';') < 0
+			&& text.indexOf('\n') < 0
+			&& text.indexOf('\r') < 0
+			&& text.charAt(0) != '#';
 	}
 
 	private static final class PendingCapture

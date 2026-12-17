@@ -66,6 +66,9 @@ class WidgetTranslator
 	private final PluginManager pluginManager;
 
 	private final Map<Integer, DialogueState> dialogueStates = new HashMap<>();
+	private final Map<Integer, DialogueState> dialogueOptionStates = new HashMap<>();
+	private final Map<Integer, DialogueState> continueStates = new HashMap<>();
+	private final Map<Integer, DialogueState> interfaceStates = new HashMap<>();
 
 	private boolean dialogueDirty;
 
@@ -117,6 +120,16 @@ class WidgetTranslator
 			translateDialogue();
 		}
 
+		if (!config.translateQuestGuide())
+		{
+			restoreStates(interfaceStates);
+			return;
+		}
+		if (!store.isLoaded(TranslationType.INTERFACE))
+		{
+			return;
+		}
+
 		if (!hasVisibleJournal())
 		{
 			return;
@@ -149,7 +162,8 @@ class WidgetTranslator
 
 	private void translateCaTasksThrottled()
 	{
-		if (client.getWidget(InterfaceID.CaTasks.UNIVERSE) == null)
+		if (!config.translateQuestGuide() || !store.isLoaded(TranslationType.INTERFACE)
+			|| client.getWidget(InterfaceID.CaTasks.UNIVERSE) == null)
 		{
 			return;
 		}
@@ -166,6 +180,10 @@ class WidgetTranslator
 
 	private void translateCaTasks()
 	{
+		if (!config.translateQuestGuide() || !store.isLoaded(TranslationType.INTERFACE))
+		{
+			return;
+		}
 		Widget root = client.getWidget(InterfaceID.CaTasks.UNIVERSE);
 		if (root != null)
 		{
@@ -193,6 +211,15 @@ class WidgetTranslator
 	void onGameTick()
 	{
 		restoreDialogue();
+		if (!config.translateDialogueOptions()
+			|| (config.questHelperIntegration() && questHelperActive()))
+		{
+			restoreStates(dialogueOptionStates);
+		}
+		if (!config.translateDialogues())
+		{
+			restoreStates(continueStates);
+		}
 		translateDialogueOptions();
 	}
 
@@ -246,6 +273,10 @@ class WidgetTranslator
 
 	private void translateWidgetText(Widget widget)
 	{
+		if (!store.isLoaded(TranslationType.INTERFACE))
+		{
+			return;
+		}
 		String text = widget.getText();
 		if (text == null || text.isEmpty())
 		{
@@ -347,12 +378,12 @@ class WidgetTranslator
 		}
 
 		Widget root = client.getWidget(InterfaceID.AreaTask.UNIVERSE);
-		if (root == null)
+		if (root == null || root.isHidden())
 		{
 			root = client.getWidget(InterfaceID.Journalscroll.UNIVERSE);
 		}
 
-		return root != null && containsRequirement(root, 0,
+		return root != null && !root.isHidden() && containsRequirement(root, 0,
 			Collections.newSetFromMap(new IdentityHashMap<Widget, Boolean>()));
 	}
 
@@ -402,7 +433,7 @@ class WidgetTranslator
 
 		for (Widget child : children)
 		{
-			if (child != task && child.getText() != null
+			if (child != null && child != task && child.getText() != null
 				&& child.getText().contains(ANNOTATION_PREFIX))
 			{
 				return true;
@@ -421,6 +452,27 @@ class WidgetTranslator
 		}
 
 		translated = preserveStrike(widget.getText(), source, translated);
+		applyWidgetTranslation(widget, translated, interfaceStates);
+	}
+
+	private void applyWidgetTranslation(Widget widget, String translated,
+		Map<Integer, DialogueState> states)
+	{
+		if (translated == null || translated.equals(widget.getText()))
+		{
+			return;
+		}
+		DialogueState existing = states.get(widget.getId());
+		String current = widget.getText();
+		if (existing != null && translated.equals(existing.translated)
+			&& current.equals(existing.translated))
+		{
+			return;
+		}
+		String original = existing != null && translated.equals(existing.translated)
+			? existing.original
+			: current;
+		states.put(widget.getId(), new DialogueState(original, translated));
 		widget.setText(translated);
 	}
 
@@ -615,15 +667,66 @@ class WidgetTranslator
 		}
 	}
 
+	private void restoreStates(Map<Integer, DialogueState> states)
+	{
+		if (states.isEmpty())
+		{
+			return;
+		}
+		Iterator<Map.Entry<Integer, DialogueState>> iterator = states.entrySet().iterator();
+		while (iterator.hasNext())
+		{
+			Map.Entry<Integer, DialogueState> entry = iterator.next();
+			DialogueState state = entry.getValue();
+			Widget widget = client.getWidget(entry.getKey());
+			if (widget == null)
+			{
+				iterator.remove();
+				continue;
+			}
+			String text = widget.getText();
+			if (state.translated.equals(text))
+			{
+				widget.setText(state.original);
+			}
+			else if (!state.original.equals(text))
+			{
+				iterator.remove();
+			}
+		}
+	}
+
+	void restoreDialogueOptions()
+	{
+		restoreStates(dialogueOptionStates);
+	}
+
+	void restoreAll()
+	{
+		restoreDialogue();
+		restoreStates(dialogueOptionStates);
+		restoreStates(continueStates);
+		restoreStates(interfaceStates);
+	}
+
 	void resetDialogue()
 	{
 		dialogueStates.clear();
 		dialogueDirty = true;
 	}
 
+	void resetAll()
+	{
+		dialogueStates.clear();
+		dialogueDirty = true;
+		dialogueOptionStates.clear();
+		continueStates.clear();
+		interfaceStates.clear();
+	}
+
 	private void translateDialogue()
 	{
-		if (!config.translateDialogues())
+		if (!config.translateDialogues() || !store.isLoaded(TranslationType.DIALOGUE))
 		{
 			return;
 		}
@@ -709,6 +812,10 @@ class WidgetTranslator
 
 	private void translateDialogueContinue(Widget dialogueText)
 	{
+		if (!store.isLoaded(TranslationType.INTERFACE))
+		{
+			return;
+		}
 		Widget parent = dialogueText.getParent();
 		Set<Widget> visited = Collections.newSetFromMap(new IdentityHashMap<Widget, Boolean>());
 		if (parent != null && translateDialogueContinue(parent, 0, visited))
@@ -753,7 +860,7 @@ class WidgetTranslator
 				{
 					translated = prefix + translated + suffix;
 				}
-				widget.setText(translated);
+				applyWidgetTranslation(widget, translated, continueStates);
 			}
 			return true;
 		}
@@ -791,6 +898,11 @@ class WidgetTranslator
 
 		if (config.questHelperIntegration() && questHelperActive())
 		{
+			restoreStates(dialogueOptionStates);
+			return;
+		}
+		if (!store.isLoaded(TranslationType.DIALOGUE))
+		{
 			return;
 		}
 
@@ -813,6 +925,21 @@ class WidgetTranslator
 				continue;
 			}
 
+			DialogueState state = dialogueOptionStates.get(child.getId());
+			if (state != null)
+			{
+				if (state.translated.equals(text))
+				{
+					continue;
+				}
+				if (state.original.equals(text))
+				{
+					child.setText(state.translated);
+					continue;
+				}
+				dialogueOptionStates.remove(child.getId());
+			}
+
 			String key = text.replace("<br>", " ").trim();
 			if (store.lookupOriginal(TranslationType.DIALOGUE, key) != null)
 			{
@@ -827,7 +954,7 @@ class WidgetTranslator
 			else if (!translated.equals(text))
 			{
 				log.debug("dialogue option: [{}] -> [{}]", text, translated);
-				child.setText(translated);
+				applyWidgetTranslation(child, translated, dialogueOptionStates);
 			}
 		}
 	}
