@@ -24,7 +24,7 @@ dependencies {
 }
 
 group = 'translator-enhanced'
-version = '2.0.5'
+version = '2.0.6'
 sourceCompatibility = '11'
 
 tasks.withType(JavaCompile) {

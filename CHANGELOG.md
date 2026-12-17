@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v2.0.6] - 2026-12-17
+
+### Fixed
+- Captured texts are cleared after a successful upload instead of being resent every five
+  minutes, and local capture skips unsafe lines, backs off on write failures and recovers
+  cleanly across restarts.
+- Legacy configuration migration now maps the original dialogue and menu option keys
+  correctly.
+- Menu translation tracks option and target independently, restores regex-translated options,
+  and no longer touches entries during `MenuOpened`.
+- Dictionary loading publishes an immutable snapshot atomically, rejects empty or malformed
+  downloads, and preserves pattern order.
+- Dialogue, option, continue-button and journal translations are restored on language,
+  config and shutdown changes; capture is disabled while dictionaries are not loaded.
+- Diary fragments keep translated requirements, align shared words and avoid conflicting
+  fragments.
+- Local capture, menu target suffixes and widget text wrapping handle edge cases safely.
+
+### Added
+- Independent online-download toggle for dialogue translations.
+- Regression tests for config migration, API collection/flush, menu state, diary fragments,
+  capture safety, pattern validation and wrapping.
+
 ## [v2.0.5] - 2026-11-24
 
 ### Fixed
