@@ -27,10 +27,10 @@ package com.translator;
 import com.google.inject.Provides;
 import net.runelite.api.Client;
 import net.runelite.api.MenuEntry;
-import net.runelite.api.events.BeforeMenuRender;
 import net.runelite.api.events.BeforeRender;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.MenuEntryAdded;
+import net.runelite.api.events.MenuOpened;
 import net.runelite.api.events.MenuOptionClicked;
 import net.runelite.api.events.ScriptPostFired;
 import net.runelite.api.events.VarbitChanged;
@@ -250,10 +250,12 @@ public class TranslatorPlugin extends Plugin
 		menuTranslator.restoreMenuOption(event);
 	}
 
-	@Subscribe
-	public void onBeforeMenuRender(BeforeMenuRender event)
+	// Run after other plugins have read the English text, but before the client sizes the
+	// menu. Read the live menu: the event's snapshot misses entries they added.
+	@Subscribe(priority = -1000f)
+	public void onMenuOpened(MenuOpened event)
 	{
-		menuTranslator.translateMenu(client.getMenuEntries());
+		menuTranslator.translateMenu(client.getMenu().getMenuEntries());
 	}
 
 	@Subscribe(priority = 1000f)

@@ -19,7 +19,7 @@ import java.util.Map;
  *   <li>the target (name): {@code Goblin} -&gt; {@code Duende}</li>
  * </ul>
  *
- * <p>Entries are only modified right before the menu is rendered, never when they are added.
+ * <p>Entries are only modified when the menu opens, never when they are added.
  * Other plugins (Menu Entry Swapper is the classic example) decide what to swap and in which
  * order by reading the option and target text, so translating earlier makes their text
  * matching fail and the menu ends up in the wrong order.</p>
