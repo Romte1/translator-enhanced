@@ -1,9 +1,16 @@
 package com.translator;
 
+import net.runelite.api.Client;
+import net.runelite.api.Menu;
 import net.runelite.api.MenuEntry;
+import net.runelite.api.events.BeforeMenuRender;
+import net.runelite.api.events.MenuOpened;
+import net.runelite.api.events.MenuOptionClicked;
+import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.util.Filepath;
 import org.junit.Test;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -44,6 +51,52 @@ public class MenuEntryTranslatorTest
 
 		translator.reset();
 		assertEquals("Buy 10", entry.getOption());
+	}
+
+	@Test
+	public void translatesOnlyWhenTheMenuOpensAfterOtherPlugins() throws Exception
+	{
+		Map<String, String> entries = new LinkedHashMap<>();
+		entries.put("re:^Buy (\\d+)$", "Comprar $1");
+		MenuEntry entry = entry("Buy 10", "Arrow");
+		Menu menu = stub(Menu.class, "getMenuEntries", new MenuEntry[]{entry});
+		TranslatorPlugin plugin = new TranslatorPlugin();
+		inject(plugin, "client", stub(Client.class, "getMenu", menu));
+		inject(plugin, "menuTranslator", translator(entries));
+
+		EventBus bus = new EventBus(e ->
+		{
+			throw new AssertionError(e);
+		});
+		String[] seenByOtherPlugin = new String[1];
+		bus.register(plugin);
+		bus.register(MenuOpened.class, e -> seenByOtherPlugin[0] = entry.getOption(), -100f);
+
+		MenuOpened opened = new MenuOpened();
+		opened.setMenuEntries(new MenuEntry[0]); // snapshot taken before the entry was added
+		bus.post(opened);
+		assertEquals("Buy 10", seenByOtherPlugin[0]);
+		assertEquals("Comprar 10", entry.getOption());
+
+		bus.post(new MenuOptionClicked(entry));
+		assertEquals("Buy 10", entry.getOption());
+
+		// Text changed after the menu was sized must not be translated.
+		bus.post(new BeforeMenuRender());
+		assertEquals("Buy 10", entry.getOption());
+	}
+
+	private static <T> T stub(Class<T> type, String method, Object result)
+	{
+		return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
+			(proxy, m, args) -> m.getName().equals(method) ? result : null));
+	}
+
+	private static void inject(Object target, String name, Object value) throws Exception
+	{
+		Field field = target.getClass().getDeclaredField(name);
+		field.setAccessible(true);
+		field.set(target, value);
 	}
 
 	private static MenuEntryTranslator translator(Map<String, String> entries)
